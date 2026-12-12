@@ -83,6 +83,19 @@ describe('Extension Lifecycle', () => {
 		expect(context.subscriptions.length).toBeGreaterThan(0);
 	});
 
+	it('marks the detected paths read-only in workspace settings on activation', () => {
+		mockProvider.getGeneratedFiles.mockReturnValue(['src/generated.ts', 'codegen/output.js']);
+
+		activate(context);
+
+		expect(vscode.workspace.getConfiguration).toHaveBeenCalledWith('files');
+		expect(vscode.workspace.getConfiguration('files').update).toHaveBeenCalledWith(
+			'readonlyInclude',
+			{ 'src/generated.ts': true, 'codegen/output.js': true },
+			vscode.ConfigurationTarget.Workspace,
+		);
+	});
+
 	it('should have a deactivate function', () => {
 		expect(deactivate).toBeDefined();
 		expect(() => deactivate()).not.toThrow();

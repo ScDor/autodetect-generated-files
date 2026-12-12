@@ -1,0 +1,40 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+local fast = new Mapping<String, Step> {
+  ["merge-conflicts"] = Builtins.check_merge_conflict
+  ["private-keys"] = Builtins.detect_private_key
+  ["eslint"] {
+    glob = "src/**/*.ts"
+    check = "node_modules/.bin/eslint -- {{files}}"
+    fix = "node_modules/.bin/eslint --fix -- {{files}}"
+  }
+  ["prettier"] {
+    depends = List("eslint")
+    glob = "src/**/*.ts"
+    check = "node_modules/.bin/prettier --check {{files}}"
+    fix = "node_modules/.bin/prettier --write {{files}}"
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = false
+    steps = fast
+  }
+  ["check"] {
+    steps = fast
+  }
+  ["fix"] {
+    fix = true
+    stage = false
+    steps = fast
+  }
+  ["pre-push"] {
+    steps {
+      ["verify"] {
+        check = "mise run check"
+      }
+    }
+  }
+}

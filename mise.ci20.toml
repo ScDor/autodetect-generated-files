@@ -1,0 +1,3 @@
+# Keep the existing Node 20 compatibility job alongside the default runtime.
+[tools]
+node = "20.20.2"
