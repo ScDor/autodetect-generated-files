@@ -109,7 +109,7 @@ describe('GeneratedFileDecorationProvider', () => {
 			provider.refresh();
 		}
 
-		it.each(['timeout', 'fatal: not a git repository: /broken'])(
+		it.each(['timeout', 'fatal: not a git repository: /broken', 'ENOENT'])(
 			'keeps protection on %s and retries when the editor becomes active',
 			async (failure) => {
 				const file = vscode.Uri.file('/work/attr.ts');
@@ -121,7 +121,7 @@ describe('GeneratedFileDecorationProvider', () => {
 				});
 				await provider.checkAndCache(file);
 				vi.mocked(vscode.commands.executeCommand).mockClear();
-				attribute = new Error(failure);
+				attribute = Object.assign(new Error(failure), { code: failure });
 				expect(await provider.checkAndCache(file, true)).toBe(true);
 				expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
 				attribute = 'unset';
@@ -130,17 +130,20 @@ describe('GeneratedFileDecorationProvider', () => {
 			},
 		);
 
-		it('keeps header protection when Git times out and the header disappears', async () => {
+		it.each([
+			{ failure: 'ENOENT', protectedAfterEdit: false },
+			{ failure: 'timeout', protectedAfterEdit: true },
+		])('handles header removal when Git reports $failure', async ({ failure, protectedAfterEdit }) => {
 			const file = vscode.Uri.file('/work/both.ts');
 			configureChecks({ regexPatterns: ['@generated'], gitAttributes: ['generated'], maxSearchChars: 0 });
 			(cp.execFile as any).mockImplementation((_cmd: string, _args: string[], _opts: object, cb: any) => {
-				cb(new Error('timeout'));
+				cb(Object.assign(new Error(failure), { code: failure }));
 			});
 			vi.mocked(fs.promises.readFile).mockResolvedValueOnce('@generated').mockResolvedValueOnce('manual');
 			expect(await provider.checkAndCache(file)).toBe(true);
 			vi.mocked(vscode.commands.executeCommand).mockClear();
-			expect(await provider.checkAndCache(file, true)).toBe(true);
-			expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
+			expect(await provider.checkAndCache(file, true)).toBe(protectedAfterEdit);
+			expect(vscode.commands.executeCommand).toHaveBeenCalledTimes(protectedAfterEdit ? 0 : 1);
 		});
 
 		it('retries a failed first read on editor activation without another watcher event', async () => {

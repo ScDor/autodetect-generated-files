@@ -6,6 +6,7 @@ import * as fs from 'fs';
 export class GeneratedFileDecorationProvider {
 	private regexPatterns: RegExp[] = [];
 	private gitAttributes: string[] = [];
+	private hasRunGit = false;
 	private excludePatterns: string[] = [];
 	private maxSearchLines: number = 5;
 	private maxSearchChars: number = 1024;
@@ -125,11 +126,14 @@ export class GeneratedFileDecorationProvider {
 			const options = { cwd, timeout: 1000, env: { ...process.env, LC_ALL: 'C' } };
 			cp.execFile('git', args, options, (err, stdout, stderr) => {
 				if (err) {
-					const unavailable = err.code === 'ENOENT' || stderr?.startsWith('fatal: not a git repository (or any ');
-					resolve(unavailable ? false : undefined);
+					// Support header-only workspaces without Git, but retry if Git disappeared.
+					const noGit = err.code === 'ENOENT' && !this.hasRunGit;
+					const outsideRepo = stderr?.startsWith('fatal: not a git repository (or any ');
+					resolve(noGit || outsideRepo ? false : undefined);
 					return;
 				}
 
+				this.hasRunGit = true;
 				const lines = stdout.toString().split('\n');
 				for (const line of lines) {
 					const parts = line.split(': ');
