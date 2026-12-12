@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import * as fs from 'fs';
+import { activate } from '../../extension';
 import { GeneratedFileDecorationProvider } from '../../generatedFileDecorationProvider';
 
 vi.mock('vscode', () => {
@@ -11,7 +12,11 @@ vi.mock('vscode', () => {
 	}
 	return {
 		EventEmitter,
+		ConfigurationTarget: { Workspace: 2 },
+		window: { visibleTextEditors: [], onDidChangeActiveTextEditor: vi.fn() },
 		workspace: {
+			createFileSystemWatcher: vi.fn(),
+			onDidChangeConfiguration: vi.fn(),
 			getConfiguration: vi.fn(),
 			getWorkspaceFolder: vi.fn(),
 			fs: {
@@ -19,6 +24,7 @@ vi.mock('vscode', () => {
 			},
 		},
 		commands: {
+			registerCommand: vi.fn(),
 			executeCommand: vi.fn(),
 		},
 		Uri: {
@@ -45,6 +51,7 @@ vi.mock('child_process', () => ({
 vi.mock('fs', () => ({
 	promises: {
 		open: vi.fn(),
+		readFile: vi.fn(),
 	},
 }));
 
@@ -370,4 +377,46 @@ describe('GeneratedFileDecorationProvider', () => {
 			expect(result).toBe(false);
 		});
 	});
+});
+
+it('removes only the file that lost its generated header from workspace read-only settings', async () => {
+	const update = vi.fn();
+	const settings = { regexPatterns: ['@generated'], maxSearchChars: 0, excludePatterns: ['skip.ts'] };
+	vi.mocked(vscode.workspace.getConfiguration).mockReturnValue({
+		get: (key: keyof typeof settings) => settings[key],
+		update,
+	} as unknown as vscode.WorkspaceConfiguration);
+	vi.mocked(vscode.workspace.getWorkspaceFolder).mockReturnValue({
+		uri: vscode.Uri.file('/work'),
+	} as vscode.WorkspaceFolder);
+	const onDidChange = vi.fn();
+	vi.mocked(vscode.workspace.createFileSystemWatcher).mockReturnValue({
+		onDidChange,
+		onDidCreate: vi.fn(),
+		onDidDelete: vi.fn(),
+	} as unknown as vscode.FileSystemWatcher);
+	activate({ subscriptions: [] } as unknown as vscode.ExtensionContext);
+	vi.mocked(vscode.commands.executeCommand).mockImplementation((name) => {
+		const registration = vi.mocked(vscode.commands.registerCommand).mock.calls.find(([id]) => id === name);
+		registration?.[1]();
+		return Promise.resolve(undefined);
+	});
+	const change = onDidChange.mock.calls[0][0];
+	const file = vscode.Uri.file('/work/file.ts');
+	vi.mocked(fs.promises.readFile).mockResolvedValue('// @generated');
+	change(vscode.Uri.file('/work/skip.ts'));
+	change(vscode.Uri.file('/work/other.ts'));
+	change(file);
+	const expectProtection = (files: Record<string, boolean>) =>
+		expect(update).toHaveBeenLastCalledWith('readonlyInclude', files, vscode.ConfigurationTarget.Workspace);
+	await vi.waitFor(() => expectProtection({ 'other.ts': true, 'file.ts': true }));
+
+	vi.mocked(fs.promises.readFile).mockResolvedValue('// hand-written');
+	change(file);
+	await vi.waitFor(() => expectProtection({ 'other.ts': true }));
+
+	update.mockClear();
+	await change(file);
+	await change(vscode.Uri.file('/work/skip.ts'));
+	expect(update).not.toHaveBeenCalled();
 });

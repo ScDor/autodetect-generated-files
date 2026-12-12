@@ -63,20 +63,21 @@ export class GeneratedFileDecorationProvider {
 		this.cache.delete(uri.toString());
 	}
 
-	async checkAndCache(uri: vscode.Uri): Promise<boolean> {
+	async checkAndCache(uri: vscode.Uri, force = false): Promise<boolean> {
 		if (uri.scheme !== 'file') {
 			return false;
 		}
 
 		const key = uri.toString();
-		if (this.cache.has(key)) {
+		if (!force && this.cache.has(key)) {
 			return this.cache.get(key) || false;
 		}
 
 		const isGenerated = await this.checkFile(uri);
+		const wasGenerated = this.cache.get(key);
 		this.cache.set(key, isGenerated);
 
-		if (isGenerated) {
+		if (isGenerated || wasGenerated) {
 			vscode.commands.executeCommand('autodetect-generated.syncReadOnly');
 		}
 		return isGenerated;

@@ -16,14 +16,9 @@ export function activate(context: vscode.ExtensionContext) {
 
 	// Watch for all file changes to trigger re-detection and read-only sync
 	const watcher = vscode.workspace.createFileSystemWatcher('**/*');
-	watcher.onDidChange((uri) => {
-		provider.update(uri);
-		provider.checkAndCache(uri);
-	});
-	watcher.onDidCreate((uri) => {
-		provider.update(uri);
-		provider.checkAndCache(uri);
-	});
+	const recheck = (uri: vscode.Uri) => provider.checkAndCache(uri, true);
+	watcher.onDidChange(recheck);
+	watcher.onDidCreate(recheck);
 	watcher.onDidDelete((uri) => {
 		provider.update(uri);
 		updateReadOnlySettings(provider);
