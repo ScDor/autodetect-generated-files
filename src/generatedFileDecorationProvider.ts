@@ -3,6 +3,11 @@ import * as cp from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 
+function workspacePath(uri: vscode.Uri): string {
+	const folder = vscode.workspace.getWorkspaceFolder(uri);
+	return folder ? path.relative(folder.uri.fsPath, uri.fsPath) : uri.fsPath;
+}
+
 export class GeneratedFileDecorationProvider {
 	private regexPatterns: RegExp[] = [];
 	private gitAttributes: string[] = [];
@@ -18,14 +23,7 @@ export class GeneratedFileDecorationProvider {
 		for (const [uriStr, entry] of this.cache.entries()) {
 			if (entry.generated) {
 				try {
-					const uri = vscode.Uri.parse(uriStr);
-					const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-					if (workspaceFolder) {
-						const relativePath = path.relative(workspaceFolder.uri.fsPath, uri.fsPath);
-						generated.push(relativePath);
-					} else {
-						generated.push(uri.fsPath);
-					}
+					generated.push(workspacePath(vscode.Uri.parse(uriStr)));
 				} catch (e) {
 					// skip
 				}
@@ -92,12 +90,11 @@ export class GeneratedFileDecorationProvider {
 
 	private async checkFile(uri: vscode.Uri): Promise<boolean | undefined> {
 		if (this.excludePatterns.length > 0) {
-			const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-			const relativePath = workspaceFolder ? path.relative(workspaceFolder.uri.fsPath, uri.fsPath) : uri.fsPath;
+			const filePath = workspacePath(uri);
 
 			for (const pattern of this.excludePatterns) {
 				const regex = new RegExp(pattern.replace(/\*/g, '.*').replace(/\?/g, '.'));
-				if (regex.test(relativePath)) {
+				if (regex.test(filePath)) {
 					return false;
 				}
 			}
@@ -158,23 +155,17 @@ export class GeneratedFileDecorationProvider {
 		}
 
 		try {
-			let text = '';
-			if (uri.scheme === 'file') {
-				if (this.maxSearchChars <= 0) {
-					text = await fs.promises.readFile(uri.fsPath, 'utf-8');
-				} else {
-					const fd = await fs.promises.open(uri.fsPath, 'r');
-					const buffer = Buffer.alloc(this.maxSearchChars);
-					const { bytesRead } = await fd.read(buffer, 0, this.maxSearchChars, 0);
-					await fd.close();
-					text = buffer.slice(0, bytesRead).toString('utf-8');
-				}
+			let text: string;
+			if (this.maxSearchChars <= 0) {
+				text = await fs.promises.readFile(uri.fsPath, 'utf-8');
 			} else {
-				const uint8Array = await vscode.workspace.fs.readFile(uri);
-				if (this.maxSearchChars <= 0) {
-					text = new TextDecoder('utf-8').decode(uint8Array);
-				} else {
-					text = new TextDecoder('utf-8').decode(uint8Array.slice(0, this.maxSearchChars));
+				const buffer = Buffer.alloc(this.maxSearchChars);
+				const fd = await fs.promises.open(uri.fsPath, 'r');
+				try {
+					const { bytesRead } = await fd.read(buffer, 0, buffer.length, 0);
+					text = buffer.toString('utf-8', 0, bytesRead);
+				} finally {
+					await fd.close();
 				}
 			}
 

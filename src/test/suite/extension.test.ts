@@ -1,7 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { assert, describe, it, expect, vi, beforeEach } from 'vitest';
 import * as vscode from 'vscode';
 import { activate, deactivate } from '../../extension';
 import { GeneratedFileDecorationProvider } from '../../generatedFileDecorationProvider';
+
+const updateFiles = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 
 vi.mock('vscode', () => {
 	const mockConfig = {
@@ -14,7 +16,7 @@ vi.mock('vscode', () => {
 			visibleTextEditors: [],
 		},
 		workspace: {
-			getConfiguration: vi.fn(() => mockConfig),
+			getConfiguration: vi.fn((section) => (section === 'files' ? { ...mockConfig, update: updateFiles } : mockConfig)),
 			onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
 			onDidSaveTextDocument: vi.fn(() => ({ dispose: vi.fn() })),
 			createFileSystemWatcher: vi.fn(() => ({
@@ -81,6 +83,26 @@ describe('Extension Lifecycle', () => {
 
 		// Check subscriptions
 		expect(context.subscriptions.length).toBeGreaterThan(0);
+	});
+
+	it('initializes workspace protection and syncs detected paths when requested', () => {
+		activate(context);
+
+		expect(updateFiles).toHaveBeenCalledExactlyOnceWith('readonlyInclude', {}, vscode.ConfigurationTarget.Workspace);
+
+		mockProvider.getGeneratedFiles.mockReturnValue(['src/generated.ts', 'codegen/output.js']);
+		const registration = vi
+			.mocked(vscode.commands.registerCommand)
+			.mock.calls.find(([id]) => id === 'autodetect-generated.syncReadOnly');
+		assert.isDefined(registration);
+		const [, syncReadOnly] = registration;
+		syncReadOnly();
+
+		expect(updateFiles).toHaveBeenLastCalledWith(
+			'readonlyInclude',
+			{ 'src/generated.ts': true, 'codegen/output.js': true },
+			vscode.ConfigurationTarget.Workspace,
+		);
 	});
 
 	it('should have a deactivate function', () => {

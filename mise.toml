@@ -1,0 +1,35 @@
+min_version = "2026.12.7"
+
+[tools]
+node = "22.24.0"
+hk = "2.16.0"
+pkl = "0.33.1"
+"npm:jscpd" = "5.4.3"
+
+[tasks.install-hooks]
+run = "hk install --mise"
+
+[tasks.focus]
+run = '''
+#!/usr/bin/env bash
+if [ "$#" -eq 0 ]; then
+  exec hk check --staged --check --no-stage
+fi
+exec hk check --check --no-stage --stash none -- "$@"
+'''
+
+[tasks.fix]
+run = "hk fix --all --no-stage"
+
+[tasks.test]
+run = "npm test --"
+
+[tasks.check]
+run = [
+  "hk check --all",
+  "jscpd src --baseline .jscpd-baseline.json --fail-on-new-clones",
+  "npm test",
+  "npm run compile",
+  "node --check out/extension.js",
+  "node --check out/generatedFileDecorationProvider.js",
+]
