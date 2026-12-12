@@ -75,8 +75,11 @@ describe('GeneratedFileDecorationProvider', () => {
 	describe('checkAndCache', () => {
 		it('should return false for non-file schemes', async () => {
 			const uri = vscode.Uri.parse('http://example.com');
-			const result = await provider.checkAndCache(uri as any);
-			expect(result).toBe(false);
+			expect(await provider.checkAndCache(uri)).toBe(false);
+			expect(cp.execFile).not.toHaveBeenCalled();
+			expect(fs.promises.open).not.toHaveBeenCalled();
+			expect(vscode.workspace.fs.readFile).not.toHaveBeenCalled();
+			expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
 		});
 
 		it('should detect and cache generated files', async () => {
@@ -122,33 +125,11 @@ describe('GeneratedFileDecorationProvider', () => {
 		});
 	});
 
-	describe('checkContent', () => {
-		it('should detect generated file via regex in content', async () => {
-			const uri = vscode.Uri.file('/test/file.ts');
-			const mockFd = {
-				read: vi.fn().mockImplementation((buf, offset, length, pos) => {
-					buf.write('// @generated\nconst x = 1;');
-					return Promise.resolve({ bytesRead: 20 });
-				}),
-				close: vi.fn().mockResolvedValue(undefined),
-			};
-			(fs.promises.open as any).mockResolvedValue(mockFd);
-
-			mockConfig.get.mockImplementation((key: string) => {
-				if (key === 'regexPatterns') return ['@generated'];
-				if (key === 'maxSearchChars') return 2048;
-				if (key === 'maxSearchLines') return 5;
-				return undefined;
-			});
-			provider.refresh();
-
-			const result = await (provider as any).checkContent(uri as any);
-			expect(result).toBe(true);
-		});
-	});
-
 	describe('getGeneratedFiles', () => {
-		it('should return relative paths for generated files in workspace', async () => {
+		it('keeps a workspace-relative path when only the absolute path is excluded', async () => {
+			const settings = { excludePatterns: ['/work/gen.ts'], gitAttributes: ['generated'] };
+			mockConfig.get.mockImplementation((key: keyof typeof settings) => settings[key]);
+			provider.refresh();
 			const uri = vscode.Uri.file('/work/gen.ts');
 			(vscode.workspace.getWorkspaceFolder as any).mockReturnValue({ uri: { fsPath: '/work' } });
 			(cp.execFile as any).mockImplementation((cmd: string, args: any, opts: any, cb: any) => {
@@ -203,37 +184,6 @@ describe('GeneratedFileDecorationProvider', () => {
 			expect(result).toBe(false);
 		});
 
-		it('should handle non-file scheme in checkContent via workspace.fs', async () => {
-			const uri = vscode.Uri.parse('vscode-test://test/file.ts');
-			(vscode.workspace.fs.readFile as any).mockResolvedValue(new TextEncoder().encode('@generated content'));
-
-			// We need to trigger checkContent directly or via checkFile with a non-file URI
-			// but checkAndCache filters by scheme.
-			const result = await (provider as any).checkContent(uri as any);
-			expect(result).toBe(true);
-		});
-
-		it('should handle errors in checkContent', async () => {
-			const uri = vscode.Uri.file('/test/error.ts');
-			(fs.promises.open as any).mockRejectedValue(new Error('read error'));
-			const result = await (provider as any).checkContent(uri as any);
-			expect(result).toBe(false);
-		});
-
-		it('should handle exclusion without workspace folder', async () => {
-			mockConfig.get.mockImplementation((key: string) => {
-				if (key === 'excludePatterns') return ['/outside/gen.ts'];
-				return [];
-			});
-			provider.refresh();
-
-			const uri = vscode.Uri.file('/outside/gen.ts');
-			(vscode.workspace.getWorkspaceFolder as any).mockReturnValue(undefined);
-
-			const result = await provider.checkAndCache(uri as any);
-			expect(result).toBe(false);
-		});
-
 		it('should call update and refresh', () => {
 			const uri = vscode.Uri.file('/test/file.ts');
 			provider.update(uri as any);
@@ -252,88 +202,69 @@ describe('GeneratedFileDecorationProvider', () => {
 		});
 	});
 
-	describe('search limits', () => {
-		it('should respect maxSearchLines', async () => {
-			mockConfig.get.mockImplementation((key: string) => {
-				if (key === 'regexPatterns') return ['@generated'];
-				if (key === 'maxSearchLines') return 2;
-				if (key === 'maxSearchChars') return 2048;
-				return undefined;
-			});
+	describe('header detection through checkAndCache', () => {
+		function configureHeader(maxSearchLines: number, maxSearchChars: number) {
+			const settings = { regexPatterns: ['@generated$'], maxSearchLines, maxSearchChars };
+			mockConfig.get.mockImplementation((key: keyof typeof settings) => settings[key]);
 			provider.refresh();
+		}
 
-			const uri = vscode.Uri.file('/test/file.ts');
-			const mockFd = {
-				read: vi.fn().mockResolvedValue({ bytesRead: 100 }),
-				close: vi.fn().mockResolvedValue(undefined),
-			};
-			(fs.promises.open as any).mockResolvedValue(mockFd);
+		function mockHeaderRead(read: (buffer: Buffer) => Promise<{ bytesRead: number }>) {
+			const close = vi.fn();
+			vi.mocked(fs.promises.open).mockResolvedValueOnce({ read, close } as unknown as fs.promises.FileHandle);
+			return close;
+		}
 
-			const originalAlloc = Buffer.alloc;
-			Buffer.alloc = vi.fn().mockReturnValue({
-				slice: vi.fn().mockReturnValue({
-					toString: () => 'line1\nline2\n@generated on line 3',
-				}),
-			}) as any;
+		it('closes the file and leaves it unprotected when reading the header fails', async () => {
+			configureHeader(5, 1024);
+			const close = mockHeaderRead(vi.fn().mockRejectedValue(new Error('read error')));
 
-			const result = await (provider as any).checkContent(uri as any);
-			expect(result).toBe(false);
-
-			Buffer.alloc = originalAlloc;
+			expect(await provider.checkAndCache(vscode.Uri.file('/test/error.ts'))).toBe(false);
+			expect(close).toHaveBeenCalledOnce();
+			expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
 		});
 
-		it('should respect maxSearchChars', async () => {
-			mockConfig.get.mockImplementation((key: string) => {
-				if (key === 'regexPatterns') return ['@generated'];
-				if (key === 'maxSearchChars') return 10;
-				if (key === 'maxSearchLines') return 0;
-				return undefined;
-			});
-			provider.refresh();
+		it.each([
+			[2, 1024, true],
+			[1, 1024, false],
+			[0, 16, true],
+			[0, 15, false],
+		] as const)('checks %i lines and %i bytes', async (lines, bytes, expected) => {
+			configureHeader(lines, bytes);
+			const close = mockHeaderRead(async (buffer) => ({ bytesRead: buffer.write('first\n@generated') }));
 
-			const uri = vscode.Uri.file('/test/file.ts');
-			const mockFd = {
-				read: vi.fn().mockImplementation((buf, offset, length, pos) => {
-					return Promise.resolve({ bytesRead: 10 });
-				}),
-				close: vi.fn().mockResolvedValue(undefined),
-			};
-			(fs.promises.open as any).mockResolvedValue(mockFd);
-
-			const originalAlloc = Buffer.alloc;
-			Buffer.alloc = vi.fn().mockImplementation((size) => {
-				return {
-					slice: vi.fn().mockReturnValue({
-						toString: () => 'too short',
-					}),
-				};
-			}) as any;
-
-			const result = await (provider as any).checkContent(uri as any);
-			expect(result).toBe(false);
-
-			Buffer.alloc = originalAlloc;
+			expect(await provider.checkAndCache(vscode.Uri.file('/test/file.ts'))).toBe(expected);
+			expect(close).toHaveBeenCalledOnce();
 		});
 
-		it('should read entire file when maxSearchChars is 0', async () => {
-			mockConfig.get.mockImplementation((key: string) => {
-				if (key === 'regexPatterns') return ['@generated'];
-				if (key === 'maxSearchChars') return 0;
-				if (key === 'maxSearchLines') return 0;
-				return undefined;
-			});
-			provider.refresh();
-
+		it('reads the entire file when both limits are zero', async () => {
+			configureHeader(0, 0);
 			const uri = vscode.Uri.file('/test/file.ts');
-			(fs.promises as any).readFile = vi.fn().mockResolvedValue('line 100: @generated');
+			fs.promises.readFile = vi.fn().mockResolvedValue('first\n'.repeat(200) + '@generated');
 
-			const result = await (provider as any).checkContent(uri as any);
-			expect(result).toBe(true);
+			expect(await provider.checkAndCache(uri)).toBe(true);
 			expect(fs.promises.readFile).toHaveBeenCalledWith(uri.fsPath, 'utf-8');
 		});
 	});
 
 	describe('exclusion patterns', () => {
+		it.each([
+			['/work', '/work/gen.ts', 'gen.ts'],
+			[undefined, '/outside/gen.ts', '/outside/gen.ts'],
+		])('matches the protection path for %s and %s before detection', async (root, file, pattern) => {
+			const settings = { excludePatterns: [pattern], gitAttributes: ['generated'], regexPatterns: ['@generated'] };
+			mockConfig.get.mockImplementation((key: keyof typeof settings) => settings[key]);
+			provider.refresh();
+			vi.mocked(vscode.workspace.getWorkspaceFolder).mockReturnValue(
+				root ? { uri: vscode.Uri.file(root), name: 'work', index: 0 } : undefined,
+			);
+
+			expect(await provider.checkAndCache(vscode.Uri.file(file))).toBe(false);
+			expect(cp.execFile).not.toHaveBeenCalled();
+			expect(fs.promises.open).not.toHaveBeenCalled();
+			expect(provider.getGeneratedFiles()).toEqual([]);
+		});
+
 		it('should exclude files matching glob patterns', async () => {
 			mockConfig.get.mockImplementation((key: string) => {
 				if (key === 'regexPatterns') return ['@generated'];
