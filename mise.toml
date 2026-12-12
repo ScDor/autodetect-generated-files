@@ -4,6 +4,7 @@ min_version = "2026.12.7"
 node = "22.24.0"
 hk = "2.16.0"
 pkl = "0.33.1"
+"npm:jscpd" = "5.4.3"
 
 [tasks.install-hooks]
 run = "hk install --mise"
@@ -26,6 +27,7 @@ run = "npm test --"
 [tasks.check]
 run = [
   "hk check --all",
+  "jscpd src --baseline .jscpd-baseline.json --fail-on-new-clones",
   "npm test",
   "npm run compile",
   "node --check out/extension.js",
