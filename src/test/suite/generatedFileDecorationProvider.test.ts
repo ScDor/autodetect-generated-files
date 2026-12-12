@@ -126,7 +126,10 @@ describe('GeneratedFileDecorationProvider', () => {
 	});
 
 	describe('getGeneratedFiles', () => {
-		it('should return relative paths for generated files in workspace', async () => {
+		it('keeps a workspace-relative path when only the absolute path is excluded', async () => {
+			const settings = { excludePatterns: ['/work/gen.ts'], gitAttributes: ['generated'] };
+			mockConfig.get.mockImplementation((key: keyof typeof settings) => settings[key]);
+			provider.refresh();
 			const uri = vscode.Uri.file('/work/gen.ts');
 			(vscode.workspace.getWorkspaceFolder as any).mockReturnValue({ uri: { fsPath: '/work' } });
 			(cp.execFile as any).mockImplementation((cmd: string, args: any, opts: any, cb: any) => {
@@ -201,18 +204,20 @@ describe('GeneratedFileDecorationProvider', () => {
 
 	describe('header detection through checkAndCache', () => {
 		function configureHeader(maxSearchLines: number, maxSearchChars: number) {
-			const settings = { regexPatterns: ['@generated'], maxSearchLines, maxSearchChars };
+			const settings = { regexPatterns: ['@generated$'], maxSearchLines, maxSearchChars };
 			mockConfig.get.mockImplementation((key: keyof typeof settings) => settings[key]);
 			provider.refresh();
 		}
 
+		function mockHeaderRead(read: (buffer: Buffer) => Promise<{ bytesRead: number }>) {
+			const close = vi.fn();
+			vi.mocked(fs.promises.open).mockResolvedValueOnce({ read, close } as unknown as fs.promises.FileHandle);
+			return close;
+		}
+
 		it('closes the file and leaves it unprotected when reading the header fails', async () => {
 			configureHeader(5, 1024);
-			const close = vi.fn();
-			vi.mocked(fs.promises.open).mockResolvedValueOnce({
-				read: vi.fn().mockRejectedValue(new Error('read error')),
-				close,
-			} as unknown as fs.promises.FileHandle);
+			const close = mockHeaderRead(vi.fn().mockRejectedValue(new Error('read error')));
 
 			expect(await provider.checkAndCache(vscode.Uri.file('/test/error.ts'))).toBe(false);
 			expect(close).toHaveBeenCalledOnce();
@@ -226,11 +231,7 @@ describe('GeneratedFileDecorationProvider', () => {
 			[0, 15, false],
 		] as const)('checks %i lines and %i bytes', async (lines, bytes, expected) => {
 			configureHeader(lines, bytes);
-			const close = vi.fn();
-			vi.mocked(fs.promises.open).mockResolvedValueOnce({
-				read: async (buffer: Buffer) => ({ bytesRead: buffer.write('first\n@generated') }),
-				close,
-			} as unknown as fs.promises.FileHandle);
+			const close = mockHeaderRead(async (buffer) => ({ bytesRead: buffer.write('first\n@generated') }));
 
 			expect(await provider.checkAndCache(vscode.Uri.file('/test/file.ts'))).toBe(expected);
 			expect(close).toHaveBeenCalledOnce();
@@ -248,8 +249,8 @@ describe('GeneratedFileDecorationProvider', () => {
 
 	describe('exclusion patterns', () => {
 		it.each([
-			['/work', '/work/gen.ts', '^gen.ts$'],
-			[undefined, '/outside/gen.ts', '^/outside/gen.ts$'],
+			['/work', '/work/gen.ts', 'gen.ts'],
+			[undefined, '/outside/gen.ts', '/outside/gen.ts'],
 		])('matches the protection path for %s and %s before detection', async (root, file, pattern) => {
 			const settings = { excludePatterns: [pattern], gitAttributes: ['generated'], regexPatterns: ['@generated'] };
 			mockConfig.get.mockImplementation((key: keyof typeof settings) => settings[key]);
