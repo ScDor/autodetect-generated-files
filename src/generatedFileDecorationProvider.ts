@@ -10,13 +10,12 @@ export class GeneratedFileDecorationProvider {
 	private maxSearchLines: number = 5;
 	private maxSearchChars: number = 1024;
 
-	// Simple cache: Uri.toString() -> boolean (isGenerated)
-	private cache: Map<string, boolean> = new Map();
+	private cache = new Map<string, { generated: boolean; retry: boolean }>();
 
 	getGeneratedFiles(): string[] {
 		const generated: string[] = [];
-		for (const [uriStr, isGenerated] of this.cache.entries()) {
-			if (isGenerated) {
+		for (const [uriStr, entry] of this.cache.entries()) {
+			if (entry.generated) {
 				try {
 					const uri = vscode.Uri.parse(uriStr);
 					const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
@@ -69,21 +68,28 @@ export class GeneratedFileDecorationProvider {
 		}
 
 		const key = uri.toString();
-		if (!force && this.cache.has(key)) {
-			return this.cache.get(key) || false;
+		const previous = this.cache.get(key);
+		if (!force && previous && !previous.retry) {
+			return previous.generated;
 		}
 
-		const isGenerated = await this.checkFile(uri);
-		const wasGenerated = this.cache.get(key);
-		this.cache.set(key, isGenerated);
+		// Replacing the entry invalidates older reads, as do deletion and refresh.
+		const entry = { generated: previous?.generated ?? false, retry: false };
+		this.cache.set(key, entry);
+		const result = await this.checkFile(uri);
+		entry.retry = result === undefined;
+		if (this.cache.get(key) !== entry || result === undefined) {
+			return Boolean(this.cache.get(key)?.generated);
+		}
 
-		if (isGenerated || wasGenerated) {
+		entry.generated = result;
+		if (result || previous?.generated) {
 			vscode.commands.executeCommand('autodetect-generated.syncReadOnly');
 		}
-		return isGenerated;
+		return result;
 	}
 
-	private async checkFile(uri: vscode.Uri): Promise<boolean> {
+	private async checkFile(uri: vscode.Uri): Promise<boolean | undefined> {
 		if (this.excludePatterns.length > 0) {
 			const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
 			const relativePath = workspaceFolder ? path.relative(workspaceFolder.uri.fsPath, uri.fsPath) : uri.fsPath;
@@ -96,16 +102,15 @@ export class GeneratedFileDecorationProvider {
 			}
 		}
 
-		if (await this.checkGitAttributes(uri)) {
-			return true;
-		}
-		if (await this.checkContent(uri)) {
-			return true;
-		}
-		return false;
+		const git = await this.checkGitAttributes(uri);
+		if (git) return true;
+		const content = await this.checkContent(uri);
+		if (content) return true;
+		// Only two definite negatives can remove existing protection.
+		return git === undefined || content === undefined ? undefined : false;
 	}
 
-	private async checkGitAttributes(uri: vscode.Uri): Promise<boolean> {
+	private async checkGitAttributes(uri: vscode.Uri): Promise<boolean | undefined> {
 		if (this.gitAttributes.length === 0) {
 			return false;
 		}
@@ -116,9 +121,12 @@ export class GeneratedFileDecorationProvider {
 		return new Promise((resolve) => {
 			const args = ['check-attr', ...this.gitAttributes, '--', uri.fsPath];
 
-			cp.execFile('git', args, { cwd: cwd, timeout: 1000 }, (err, stdout) => {
+			// Keep Git's no-repository diagnostic stable across locales.
+			const options = { cwd, timeout: 1000, env: { ...process.env, LC_ALL: 'C' } };
+			cp.execFile('git', args, options, (err, stdout, stderr) => {
 				if (err) {
-					resolve(false);
+					const unavailable = err.code === 'ENOENT' || stderr?.startsWith('fatal: not a git repository (or any ');
+					resolve(unavailable ? false : undefined);
 					return;
 				}
 
@@ -140,7 +148,7 @@ export class GeneratedFileDecorationProvider {
 		});
 	}
 
-	private async checkContent(uri: vscode.Uri): Promise<boolean> {
+	private async checkContent(uri: vscode.Uri): Promise<boolean | undefined> {
 		if (this.regexPatterns.length === 0) {
 			return false;
 		}
@@ -177,7 +185,7 @@ export class GeneratedFileDecorationProvider {
 				}
 			}
 		} catch (e) {
-			// Ignore errors
+			return undefined;
 		}
 		return false;
 	}

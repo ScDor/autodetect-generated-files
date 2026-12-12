@@ -104,6 +104,70 @@ describe('GeneratedFileDecorationProvider', () => {
 			expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
 		});
 
+		function configureChecks(settings: Record<string, unknown>) {
+			mockConfig.get.mockImplementation((key: string) => settings[key]);
+			provider.refresh();
+		}
+
+		it.each(['timeout', 'fatal: not a git repository: /broken'])(
+			'keeps protection on %s and retries when the editor becomes active',
+			async (failure) => {
+				const file = vscode.Uri.file('/work/attr.ts');
+				configureChecks({ gitAttributes: ['generated'] });
+				let attribute: string | Error = 'set';
+				(cp.execFile as any).mockImplementation((_cmd: string, _args: string[], _opts: object, cb: any) => {
+					if (attribute instanceof Error) cb(attribute, '', failure);
+					else cb(null, '/work/attr.ts: generated: ' + attribute);
+				});
+				await provider.checkAndCache(file);
+				vi.mocked(vscode.commands.executeCommand).mockClear();
+				attribute = new Error(failure);
+				expect(await provider.checkAndCache(file, true)).toBe(true);
+				expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
+				attribute = 'unset';
+				expect(await provider.checkAndCache(file)).toBe(false);
+				expect(vscode.commands.executeCommand).toHaveBeenCalledOnce();
+			},
+		);
+
+		it('keeps header protection when Git times out and the header disappears', async () => {
+			const file = vscode.Uri.file('/work/both.ts');
+			configureChecks({ regexPatterns: ['@generated'], gitAttributes: ['generated'], maxSearchChars: 0 });
+			(cp.execFile as any).mockImplementation((_cmd: string, _args: string[], _opts: object, cb: any) => {
+				cb(new Error('timeout'));
+			});
+			vi.mocked(fs.promises.readFile).mockResolvedValueOnce('@generated').mockResolvedValueOnce('manual');
+			expect(await provider.checkAndCache(file)).toBe(true);
+			vi.mocked(vscode.commands.executeCommand).mockClear();
+			expect(await provider.checkAndCache(file, true)).toBe(true);
+			expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
+		});
+
+		it('retries a failed first read on editor activation without another watcher event', async () => {
+			const file = vscode.Uri.file('/work/busy.ts');
+			configureChecks({ regexPatterns: ['@generated'], maxSearchChars: 0 });
+			vi.mocked(fs.promises.readFile).mockRejectedValueOnce(new Error('busy')).mockResolvedValueOnce('@generated');
+			expect(await provider.checkAndCache(file, true)).toBe(false);
+			expect(await provider.checkAndCache(file)).toBe(true);
+			expect(vscode.commands.executeCommand).toHaveBeenCalledOnce();
+		});
+
+		it('ignores a slow negative read after a newer generated result', async () => {
+			const file = vscode.Uri.file('/work/rapid.ts');
+			configureChecks({ regexPatterns: ['@generated'], maxSearchChars: 0 });
+			let finish!: (text: string) => void;
+			const slow = new Promise<string>((resolve) => {
+				finish = resolve;
+			});
+			vi.mocked(fs.promises.readFile).mockReturnValueOnce(slow).mockResolvedValueOnce('@generated');
+			const older = provider.checkAndCache(file, true);
+			await provider.checkAndCache(file, true);
+			finish('manual');
+			await older;
+			expect(await provider.checkAndCache(file)).toBe(true);
+			expect(vscode.commands.executeCommand).toHaveBeenCalledOnce();
+		});
+
 		it('should return false for non-generated files', async () => {
 			const uri = vscode.Uri.file('/test/file.ts');
 			(cp.execFile as any).mockImplementation((cmd: string, args: any, opts: any, cb: any) => {
@@ -198,7 +262,7 @@ describe('GeneratedFileDecorationProvider', () => {
 				cb(new Error('git error'));
 			});
 			const result = await (provider as any).checkGitAttributes(uri as any);
-			expect(result).toBe(false);
+			expect(result).toBeUndefined();
 		});
 
 		it('should handle missing git attributes values', async () => {
@@ -224,7 +288,7 @@ describe('GeneratedFileDecorationProvider', () => {
 			const uri = vscode.Uri.file('/test/error.ts');
 			(fs.promises.open as any).mockRejectedValue(new Error('read error'));
 			const result = await (provider as any).checkContent(uri as any);
-			expect(result).toBe(false);
+			expect(result).toBeUndefined();
 		});
 
 		it('should handle exclusion without workspace folder', async () => {
@@ -379,44 +443,65 @@ describe('GeneratedFileDecorationProvider', () => {
 	});
 });
 
-it('removes only the file that lost its generated header from workspace read-only settings', async () => {
-	const update = vi.fn();
-	const settings = { regexPatterns: ['@generated'], maxSearchChars: 0, excludePatterns: ['skip.ts'] };
-	vi.mocked(vscode.workspace.getConfiguration).mockReturnValue({
-		get: (key: keyof typeof settings) => settings[key],
-		update,
-	} as unknown as vscode.WorkspaceConfiguration);
-	vi.mocked(vscode.workspace.getWorkspaceFolder).mockReturnValue({
-		uri: vscode.Uri.file('/work'),
-	} as vscode.WorkspaceFolder);
-	const onDidChange = vi.fn();
-	vi.mocked(vscode.workspace.createFileSystemWatcher).mockReturnValue({
-		onDidChange,
-		onDidCreate: vi.fn(),
-		onDidDelete: vi.fn(),
-	} as unknown as vscode.FileSystemWatcher);
-	activate({ subscriptions: [] } as unknown as vscode.ExtensionContext);
-	vi.mocked(vscode.commands.executeCommand).mockImplementation((name) => {
-		const registration = vi.mocked(vscode.commands.registerCommand).mock.calls.find(([id]) => id === name);
-		registration?.[1]();
-		return Promise.resolve(undefined);
-	});
-	const change = onDidChange.mock.calls[0][0];
-	const file = vscode.Uri.file('/work/file.ts');
-	vi.mocked(fs.promises.readFile).mockResolvedValue('// @generated');
-	change(vscode.Uri.file('/work/skip.ts'));
-	change(vscode.Uri.file('/work/other.ts'));
-	change(file);
-	const expectProtection = (files: Record<string, boolean>) =>
-		expect(update).toHaveBeenLastCalledWith('readonlyInclude', files, vscode.ConfigurationTarget.Workspace);
-	await vi.waitFor(() => expectProtection({ 'other.ts': true, 'file.ts': true }));
+it.each(['onDidChange', 'onDidCreate'] as const)(
+	'%s removes only the file that lost its generated header',
+	async (event) => {
+		const update = vi.fn();
+		const settings = {
+			regexPatterns: ['@generated'],
+			gitAttributes: ['generated'],
+			maxSearchChars: 0,
+			excludePatterns: ['skip.ts'],
+		};
+		(cp.execFile as any).mockImplementation((_cmd: string, _args: string[], _opts: object, cb: any) => {
+			cb(new Error('git failed'), '', 'fatal: not a git repository (or any of the parent directories): .git');
+		});
+		vi.mocked(vscode.workspace.getConfiguration).mockImplementation((section) => {
+			const config = section === 'files' ? { update } : { get: (key: keyof typeof settings) => settings[key] };
+			return config as unknown as vscode.WorkspaceConfiguration;
+		});
+		vi.mocked(vscode.workspace.getWorkspaceFolder).mockReturnValue({
+			uri: vscode.Uri.file('/work'),
+		} as vscode.WorkspaceFolder);
+		const onDidChange = vi.fn();
+		const onDidCreate = vi.fn();
+		vi.mocked(vscode.workspace.createFileSystemWatcher).mockReturnValue({
+			onDidChange,
+			onDidCreate,
+			onDidDelete: vi.fn(),
+		} as unknown as vscode.FileSystemWatcher);
+		const commands = new Map<string, () => void>();
+		vi.mocked(vscode.commands.registerCommand).mockImplementation((name, handler) => {
+			commands.set(name, handler);
+			return { dispose: vi.fn() };
+		});
+		vi.mocked(vscode.commands.executeCommand).mockImplementation((name) => {
+			commands.get(name)?.();
+			return Promise.resolve(undefined);
+		});
+		activate({ subscriptions: [] } as unknown as vscode.ExtensionContext);
+		const change = { onDidChange, onDidCreate }[event].mock.calls[0][0];
+		const file = vscode.Uri.file('/work/file.ts');
+		vi.mocked(fs.promises.readFile).mockResolvedValue('// @generated');
+		await change(vscode.Uri.file('/work/skip.ts'));
+		await change(vscode.Uri.file('/work/other.ts'));
+		await change(file);
+		const expectProtection = (files: Record<string, boolean>) =>
+			expect(update).toHaveBeenLastCalledWith('readonlyInclude', files, vscode.ConfigurationTarget.Workspace);
+		expectProtection({ 'other.ts': true, 'file.ts': true });
 
-	vi.mocked(fs.promises.readFile).mockResolvedValue('// hand-written');
-	change(file);
-	await vi.waitFor(() => expectProtection({ 'other.ts': true }));
+		update.mockClear();
+		vi.mocked(fs.promises.readFile).mockRejectedValueOnce(new Error('busy'));
+		await change(file);
+		expect(update).not.toHaveBeenCalled();
 
-	update.mockClear();
-	await change(file);
-	await change(vscode.Uri.file('/work/skip.ts'));
-	expect(update).not.toHaveBeenCalled();
-});
+		vi.mocked(fs.promises.readFile).mockResolvedValue('// hand-written');
+		await change(file);
+		expectProtection({ 'other.ts': true });
+
+		update.mockClear();
+		await change(file);
+		await change(vscode.Uri.file('/work/skip.ts'));
+		expect(update).not.toHaveBeenCalled();
+	},
+);
